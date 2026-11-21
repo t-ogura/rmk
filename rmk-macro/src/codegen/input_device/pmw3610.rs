@@ -76,6 +76,14 @@ pub(crate) fn expand_pmw3610_device(
         let force_awake = sensor.force_awake;
         let smart_mode = sensor.smart_mode;
         let report_hz: u16 = sensor.report_hz;
+        // The gate is a no-op at threshold 0, so it is only spelled out when set.
+        let deadzone = if sensor.deadzone_threshold > 0 {
+            let threshold: u16 = sensor.deadzone_threshold;
+            let timeout_ms: u64 = sensor.deadzone_timeout_ms as u64;
+            quote! { .with_deadzone(#threshold, ::embassy_time::Duration::from_millis(#timeout_ms)) }
+        } else {
+            quote! {}
+        };
 
         // Generate motion pin initialization (optional)
         let motion_pin_init = if let Some(motion_pin) = &sensor.motion {
@@ -114,6 +122,7 @@ pub(crate) fn expand_pmw3610_device(
             };
 
             PointingDevice::<Pmw3610<_, _, _>>::with_report_hz(#sensor_id, spi_bus, cs, motion, config, #report_hz)
+                #deadzone
         };
 
         // Generate device initialization based on chip series

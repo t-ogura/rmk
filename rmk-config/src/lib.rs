@@ -888,6 +888,10 @@ pub(crate) struct AutoMouseLayerConfig {
     /// Minimum absolute axis delta required to be considered as motion.
     /// Defaults to `1` (any motion). Helpful to filter out sensor noise.
     pub threshold: Option<u16>,
+    /// Layers that suppress this entry: while any of them is active, motion does
+    /// not activate `target_layer`. Use it for layers that already give the
+    /// pointing device a job of their own, such as a scroll layer.
+    pub exclude_layers: Option<Vec<u8>>,
     /// When `true`, non-mouse key presses deactivate `target_layer` immediately (mouse HID keys and `extra_mouse_keys` excepted).
     /// Macro-emitted keycodes, `Again`/`Repeat`, and `GraveEscape` cannot be classified and never deactivate the layer.
     pub deactivate_on_key: Option<bool>,
@@ -1202,6 +1206,10 @@ const fn default_false() -> bool {
     false
 }
 
+const fn default_deadzone_timeout_ms() -> u32 {
+    300
+}
+
 const fn default_pointing_report_hz() -> u16 {
     125
 }
@@ -1271,6 +1279,7 @@ pub struct InputDeviceConfig {
     pub encoder: Option<Vec<EncoderConfig>>,
     pub pointing: Option<Vec<PointingDeviceConfig>>,
     pub joystick: Option<Vec<JoystickConfig>>,
+    pub paw3222: Option<Vec<Paw3222Config>>,
     pub pmw3610: Option<Vec<Pmw3610Config>>,
     pub pmw33xx: Option<Vec<Pmw33xxConfig>>,
     pub iqs5xx: Option<Vec<Iqs5xxConfig>>,
@@ -1293,6 +1302,62 @@ pub struct JoystickConfig {
     pub transform: Vec<Vec<i16>>,
     pub bias: Vec<i16>,
     pub resolution: u16,
+}
+
+/// PAW3222 optical mouse sensor configuration
+///
+/// Same single-wire (SDIO) half-duplex SPI as the PMW3610, so `spi.mosi` and
+/// `spi.miso` must name the same pin (or one of them may be left empty).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Paw3222Config {
+    /// Name of the sensor (used for variable naming)
+    pub name: String,
+    /// id of the device
+    pub id: Option<u8>,
+    /// SPI pins
+    pub spi: SpiConfig,
+    /// Optional motion interrupt pin
+    pub motion: Option<String>,
+    /// CPI resolution (608-4826, step 38). Optional, uses sensor default if not set.
+    pub cpi: Option<u16>,
+    /// Invert X axis at the sensor
+    #[serde(default)]
+    pub invert_x: bool,
+    /// Invert Y axis at the sensor
+    #[serde(default)]
+    pub invert_y: bool,
+    /// Swap X and Y axes at the sensor
+    #[serde(default)]
+    pub swap_xy: bool,
+    /// Force awake mode (disable power saving)
+    #[serde(default)]
+    pub force_awake: bool,
+    /// Report rate (Hz). Motion will be accumulated and emitted at this rate.
+    #[serde(default = "default_pointing_report_hz")]
+    pub report_hz: u16,
+    /// Counts of motion (|dx| + |dy|, summed over a burst) a burst must reach
+    /// before it is reported. Filters the odd count a resting sensor emits,
+    /// which would otherwise raise the auto mouse layer. 0 (default) disables.
+    #[serde(default)]
+    pub deadzone_threshold: u16,
+    /// Idle time in milliseconds that ends a burst, so the next one is gated
+    /// again. Default 300.
+    #[serde(default = "default_deadzone_timeout_ms")]
+    pub deadzone_timeout_ms: u32,
+    /// Invert X axis in the PointingProcessor
+    #[serde(default)]
+    pub proc_invert_x: bool,
+    /// Invert Y axis in the PointingProcessor
+    #[serde(default)]
+    pub proc_invert_y: bool,
+    /// Swap X and Y axes in the PointingProcessor
+    #[serde(default)]
+    pub proc_swap_xy: bool,
+    /// Cursor acceleration in the PointingProcessor. Off unless configured.
+    pub acceleration: Option<PointingAccelerationConfig>,
+    /// Scroll-mode acceleration in the PointingProcessor. Off unless configured.
+    pub scroll_acceleration: Option<PointingAccelerationConfig>,
 }
 
 /// PMW3610 optical mouse sensor configuration
@@ -1327,6 +1392,15 @@ pub struct Pmw3610Config {
     /// Report rate (Hz). Motion will be accumulated and emitted at this rate.
     #[serde(default = "default_pointing_report_hz")]
     pub report_hz: u16,
+    /// Counts of motion (|dx| + |dy|, summed over a burst) a burst must reach
+    /// before it is reported. Filters the odd count a resting sensor emits,
+    /// which would otherwise raise the auto mouse layer. 0 (default) disables.
+    #[serde(default)]
+    pub deadzone_threshold: u16,
+    /// Idle time in milliseconds that ends a burst, so the next one is gated
+    /// again. Default 300.
+    #[serde(default = "default_deadzone_timeout_ms")]
+    pub deadzone_timeout_ms: u32,
     #[serde(default)]
     pub proc_invert_x: bool,
     /// Invert Y axis
@@ -1395,6 +1469,15 @@ pub struct Pmw33xxConfig {
     /// Report rate (Hz). Motion will be accumulated and emitted at this rate.
     #[serde(default = "default_pointing_report_hz")]
     pub report_hz: u16,
+    /// Counts of motion (|dx| + |dy|, summed over a burst) a burst must reach
+    /// before it is reported. Filters the odd count a resting sensor emits,
+    /// which would otherwise raise the auto mouse layer. 0 (default) disables.
+    #[serde(default)]
+    pub deadzone_threshold: u16,
+    /// Idle time in milliseconds that ends a burst, so the next one is gated
+    /// again. Default 300.
+    #[serde(default = "default_deadzone_timeout_ms")]
+    pub deadzone_timeout_ms: u32,
 }
 
 /// Azoteq IQS5xx trackpad configuration.

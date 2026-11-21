@@ -73,6 +73,64 @@ pub enum InitState {
     Failed,
 }
 
+/// Gate on the first reports of a burst of motion.
+///
+/// A resting trackball still reports the odd count -- a nudge of the desk, a
+/// temperature drift -- and one count is enough to raise an auto mouse layer.
+/// Reports are held back until the counts of one burst (`|dx| + |dy|`,
+/// summed across reports) reach `threshold`; from then on the burst passes
+/// untouched. A burst ends after `timeout` without motion. Deliberate motion
+/// crosses the threshold within a report or two and loses only those counts.
+#[derive(Clone, Copy, Debug)]
+pub struct Deadzone {
+    /// Counts a burst must reach before it is reported. 0 disables the gate.
+    pub threshold: u16,
+    /// Idle time after which the next report starts a new burst.
+    pub timeout: Duration,
+    sum: u32,
+    passed: bool,
+    last_motion: Option<Instant>,
+}
+
+impl Default for Deadzone {
+    fn default() -> Self {
+        Self::new(0, Duration::from_millis(300))
+    }
+}
+
+impl Deadzone {
+    pub const fn new(threshold: u16, timeout: Duration) -> Self {
+        Self {
+            threshold,
+            timeout,
+            sum: 0,
+            passed: false,
+            last_motion: None,
+        }
+    }
+
+    /// Whether the report `(dx, dy)` at `now` is let through.
+    fn admit(&mut self, dx: i16, dy: i16, now: Instant) -> bool {
+        if self.threshold == 0 {
+            return true;
+        }
+        if let Some(last) = self.last_motion
+            && now.duration_since(last) >= self.timeout
+        {
+            self.sum = 0;
+            self.passed = false;
+        }
+        self.last_motion = Some(now);
+        if !self.passed {
+            self.sum = self
+                .sum
+                .saturating_add(dx.unsigned_abs() as u32 + dy.unsigned_abs() as u32);
+            self.passed = self.sum >= self.threshold as u32;
+        }
+        self.passed
+    }
+}
+
 /// PointingDevice an InputDevice for RMK
 ///
 /// This device publishes `PointingEvent` events with relative X/Y movement.
@@ -84,14 +142,24 @@ pub struct PointingDevice<S: PointingDriver> {
     pub poll_interval: Duration,
     pub id: u8,
     pub report_interval: Duration,
-    pub last_poll: Instant,
+    /// When the sensor was last read, or `None` before the first read. Not a
+    /// sentinel value: at the start of a test `Instant::now()` is `Instant::MIN`,
+    /// so "never" has to be its own state.
+    pub last_poll: Option<Instant>,
     pub last_report: Instant,
     pub accumulated_x: i32,
     pub accumulated_y: i32,
+    pub deadzone: Deadzone,
 }
 
 impl<S: PointingDriver> PointingDevice<S> {
     const MAX_INIT_RETRIES: u8 = 3;
+
+    /// Hold back the first `threshold` counts of every burst of motion; see [`Deadzone`].
+    pub fn with_deadzone(mut self, threshold: u16, timeout: Duration) -> Self {
+        self.deadzone = Deadzone::new(threshold, timeout);
+        self
+    }
 
     async fn try_init(&mut self) -> bool {
         match self.init_state {
@@ -160,6 +228,10 @@ impl<S: PointingDriver> PointingDevice<S> {
         self.accumulated_x = 0;
         self.accumulated_y = 0;
 
+        if !self.deadzone.admit(dx, dy, Instant::now()) {
+            return None;
+        }
+
         Some(PointingEvent {
             device_id: self.id,
             axes: [
@@ -224,24 +296,26 @@ impl<S: PointingDriver> PointingDevice<S> {
             }
         }
 
-        if self.last_poll == Instant::MIN {
-            self.last_poll = Instant::now();
-        }
         if self.last_report == Instant::MIN {
             self.last_report = Instant::now();
         }
 
         loop {
             let poll_wait = async {
+                // The motion pin is level-triggered and low again as soon as the
+                // sensor has a new frame, so waiting on it alone reads the sensor
+                // on every frame at speed. `poll_interval` spaces the reads; the
+                // sensor accumulates deltas in between.
+                let spacing = async {
+                    // The first read is immediate; `poll_interval` spaces the ones after.
+                    if let Some(last) = self.last_poll {
+                        Timer::after(self.poll_interval.checked_sub(last.elapsed()).unwrap_or(Duration::MIN)).await;
+                    }
+                };
                 if let Some(gpio) = self.sensor.motion_gpio() {
-                    let _ = gpio.wait_for_low().await;
+                    let _ = embassy_futures::join::join(gpio.wait_for_low(), spacing).await;
                 } else {
-                    Timer::after(
-                        self.poll_interval
-                            .checked_sub(self.last_poll.elapsed())
-                            .unwrap_or(Duration::MIN),
-                    )
-                    .await;
+                    spacing.await;
                 }
             };
 
@@ -259,12 +333,16 @@ impl<S: PointingDriver> PointingDevice<S> {
                 }
             };
 
-            match select(poll_wait, report_wait).await {
-                Either::First(_) => {
-                    self.poll_once().await;
-                    self.last_poll = Instant::now();
-                }
+            // `select` returns its first ready argument without polling the
+            // second, and during fast movement the motion pin is always ready --
+            // so the report goes first, or it is never polled at all. It is
+            // `pending` unless motion is accumulated and the interval is up.
+            match select(report_wait, poll_wait).await {
                 Either::Second(_) => {
+                    self.poll_once().await;
+                    self.last_poll = Some(Instant::now());
+                }
+                Either::First(_) => {
                     if let Some(event) = self.take_report_event() {
                         self.last_report = Instant::now();
                         return event;
@@ -834,10 +912,14 @@ impl<'a> PointingProcessor<'a> {
     // pointing device events are used to change the mode (cursor/scroll/sniper) of the processor based on the device id. This allows users to trigger different modes if desired.
     pub async fn on_pointing_processor_event(&mut self, event: PointingProcessorEvent) {
         if self.config.device_id == ALL_POINTING_DEVICES || self.config.device_id == event.device_id {
-            debug!(
-                "PointingProcessor {}: setting mode to {:?}",
-                self.config.device_id, event.mode
-            );
+            // A controller may re-announce the current mode; only a change is
+            // worth a line, or a periodic announcement floods a small log buffer.
+            if event.mode != self.current_mode {
+                debug!(
+                    "PointingProcessor {}: setting mode to {:?}",
+                    self.config.device_id, event.mode
+                );
+            }
             self.set_pointing_mode(event.mode);
         }
     }
@@ -1040,10 +1122,11 @@ mod tests {
             id: 1,
 
             report_interval: Duration::from_millis(1),
-            last_poll: Instant::MIN,
+            last_poll: None,
             last_report: Instant::MIN,
             accumulated_x: 0,
             accumulated_y: 0,
+            deadzone: Deadzone::default(),
         };
 
         let mut result = false;
@@ -1082,10 +1165,11 @@ mod tests {
             id: 1,
 
             report_interval: Duration::from_millis(1),
-            last_poll: Instant::MIN,
+            last_poll: None,
             last_report: Instant::MIN,
             accumulated_x: 0,
             accumulated_y: 0,
+            deadzone: Deadzone::default(),
         };
 
         // Run the async try_init
@@ -1115,10 +1199,11 @@ mod tests {
             id: 1,
 
             report_interval: Duration::from_millis(1),
-            last_poll: Instant::MIN,
+            last_poll: None,
             last_report: Instant::MIN,
             accumulated_x: 0,
             accumulated_y: 0,
+            deadzone: Deadzone::default(),
         };
 
         let inited = block_on(device.try_init());
@@ -1148,11 +1233,12 @@ mod tests {
             init_state: InitState::Ready,
             poll_interval: Duration::from_millis(1),
             report_interval: Duration::from_millis(1),
-            last_poll: Instant::MIN,
+            last_poll: None,
             last_report: Instant::MIN,
             accumulated_x: 0,
             accumulated_y: 0,
             id: 1,
+            deadzone: Deadzone::default(),
         };
 
         let event = block_on(device.read_event());
@@ -1184,10 +1270,11 @@ mod tests {
             id: 1,
 
             report_interval: Duration::from_millis(1),
-            last_poll: Instant::MIN,
+            last_poll: None,
             last_report: Instant::MIN,
             accumulated_x: 0,
             accumulated_y: 0,
+            deadzone: Deadzone::default(),
         };
 
         let start = Instant::now();
@@ -2077,5 +2164,28 @@ mod tests {
         let (ox, oy) = acc.accumulate(i16::MIN, i16::MIN, (1, 1), (1, 1));
         assert_eq!(ox, i16::MIN);
         assert_eq!(oy, i16::MIN);
+    }
+
+    #[test]
+    fn deadzone_holds_a_burst_until_the_threshold_and_resets_after_the_timeout() {
+        let mut dz = Deadzone::new(10, Duration::from_millis(300));
+        let t0 = Instant::from_millis(1000);
+        // Noise: three counts, then nothing -- never reported.
+        assert!(!dz.admit(1, 0, t0));
+        assert!(!dz.admit(0, -2, t0 + Duration::from_millis(8)));
+        // A new burst after the timeout starts from zero again.
+        assert!(!dz.admit(3, 3, t0 + Duration::from_millis(400)));
+        // Deliberate motion within the same burst crosses the threshold and
+        // that report passes, as does everything after it.
+        assert!(dz.admit(4, 0, t0 + Duration::from_millis(408)));
+        assert!(dz.admit(1, 0, t0 + Duration::from_millis(416)));
+        // Idle again: the gate closes.
+        assert!(!dz.admit(1, 0, t0 + Duration::from_millis(1000)));
+    }
+
+    #[test]
+    fn deadzone_zero_threshold_passes_everything() {
+        let mut dz = Deadzone::default();
+        assert!(dz.admit(1, 0, Instant::from_millis(0)));
     }
 }

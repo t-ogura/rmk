@@ -235,6 +235,9 @@ target_layer = 3
 timeout = "600ms"
 # Minimum absolute X/Y delta counted as motion, defaults to 1
 threshold = 2
+# Layers that suppress this entry -- while one of them is active, motion does not
+# activate target_layer. Use for layers that already drive the pointing device
+exclude_layers = []
 # Deactivate the layer on any non-mouse key press; requires [event.action] subs >= 1
 deactivate_on_key = false
 # Keys that don't deactivate the layer when deactivate_on_key is set
@@ -263,8 +266,8 @@ transform = [[80, 0], [0, 80]]
 bias = [29130, 29365]
 resolution = 6
 
-# PMW3610 optical sensor. [[input_device.pmw33xx]] and [[input_device.iqs5xx]] follow the same
-# pattern, see their documentation pages
+# PMW3610 optical sensor. [[input_device.paw3222]], [[input_device.pmw33xx]] and
+# [[input_device.iqs5xx]] follow the same pattern, see their documentation pages
 [[input_device.pmw3610]]
 name = "trackball0"
 # Pointing device id, pairs the sensor with its PointingProcessor and [[behavior.auto_mouse_layer]]. Defaults to 0
@@ -273,6 +276,10 @@ spi = { instance = "bitbang0", sck = "P0_05", mosi = "P0_04", miso = "P0_04", cs
 # Motion interrupt pin; omit to poll the sensor
 motion = "P0_02"
 cpi = 800
+# Optional deadzone: report a burst of motion only once it reaches this many counts
+# (|dx| + |dy|); a burst ends after deadzone_timeout_ms idle. 0 (default) = off
+# deadzone_threshold = 10
+# deadzone_timeout_ms = 300
 
 # Lighting configuration, if you don't have any light, just ignore this section.
 [light]
