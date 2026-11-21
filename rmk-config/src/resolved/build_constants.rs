@@ -59,6 +59,9 @@ pub struct BuildConstants {
     pub ble_use_2m_phy: bool,
     pub ble_profile_name_suffix: bool,
     pub split_central_sleep_timeout_seconds: u32,
+    /// Advertising TX power in dBm: `[ble] default_tx_power`, or the +8 dBm
+    /// advertising has always used when it is unset.
+    pub ble_adv_tx_power_dbm: i8,
     pub max_auto_mouse_layers: usize,
     /// Rynk RX/TX buffer size (bytes).
     pub rynk_buffer_size: usize,
@@ -326,6 +329,7 @@ impl crate::KeyboardTomlConfig {
             ble_use_2m_phy: self.ble.as_ref().and_then(|ble| ble.use_2m_phy).unwrap_or(true),
             ble_profile_name_suffix,
             split_central_sleep_timeout_seconds: rmk.split_central_sleep_timeout_seconds,
+            ble_adv_tx_power_dbm: self.ble.as_ref().and_then(|ble| ble.default_tx_power).unwrap_or(8),
             max_auto_mouse_layers,
             rynk_buffer_size: rmk.rynk_buffer_size,
             dongle_pairing_window_secs: rmk.dongle_pairing_window_secs,
