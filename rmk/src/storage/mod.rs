@@ -26,7 +26,7 @@ use {
 
 #[cfg(feature = "_ble")]
 use crate::ble::profile::ProfileInfo;
-use crate::boot::reboot_keyboard;
+use crate::boot::reboot_keyboard_for;
 use crate::config;
 use crate::config::StorageConfig;
 #[cfg(all(feature = "_ble", feature = "split"))]
@@ -562,7 +562,7 @@ impl<F: AsyncNorFlash> crate::core_traits::Runnable for Storage<F> {
                 FlashOperationMessage::Read(key) => self.fetch(key).await,
                 FlashOperationMessage::Reset => {
                     let _ = self.flash.erase_all().await;
-                    reboot_keyboard();
+                    reboot_keyboard_for(crate::boot::RebootReason::Requested);
                     // Only `std` returns from reboot; the cache no longer describes the flash, so serve nothing.
                     core::future::pending().await
                 }
