@@ -26,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- PAW3222 optical sensor driver (`rmk::input_device::paw3222`, `[[input_device.paw3222]]`), on the bit-banged single-wire bus the PMW3610 uses.
+- Pointing devices: an optional deadzone (`deadzone_threshold` / `deadzone_timeout_ms`, `PointingDevice::with_deadzone`) that holds back a burst of motion until it has reached a count, so a resting sensor's stray counts do not raise the auto mouse layer.
+- `[[behavior.auto_mouse_layer]] exclude_layers`: layers that suppress the auto mouse layer while active, such as a scroll layer.
+- BLE advertising uses `[ble] default_tx_power` instead of a fixed +8 dBm.
+- A sleeping split central keeps a low-duty reconnect scan (30 ms of every 600 ms) for its known peripherals.
+- nRF: `reboot_keyboard_for` leaves the reason for a self-reboot in `POWER.GPREGRET2` (`0xA0 | RebootReason`).
+- rmk-macro: rmk features forwarded through the user crate's own `[features]` can be named in the `RMK_FEATURES` environment variable (set from `build.rs`).
+
 - `KeyboardEvent::keycode` executes a direct keycode without keymap, combo or fork lookup; `Virtual(u8)` remains a software keymap position.
 - Pointer acceleration in `PointingProcessor` for every pointing device: motion faster than a threshold is scaled up in proportion to its speed, up to a maximum, in cursor mode (`acceleration = { from, max }` in `keyboard.toml`) and scroll mode (`scroll_acceleration`). Off by default.
 - Fractional cursor speed: `CursorConfig::divisor_x`/`divisor_y` divide cursor motion, carrying the remainder between motions, so a cursor slower than the sensor loses no movement and still accelerates.
