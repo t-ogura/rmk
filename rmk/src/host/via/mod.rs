@@ -1,6 +1,7 @@
 use byteorder::{BigEndian, ByteOrder, LittleEndian};
 use embassy_time::Instant;
 use embedded_io_async::{Read, Write};
+use rmk_types::action::KeyAction;
 use rmk_types::protocol::vial::{VIA_FIRMWARE_VERSION, VIA_PROTOCOL_VERSION, ViaCommand, ViaKeyboardInfo};
 use vial::process_vial;
 
@@ -13,6 +14,21 @@ use crate::{MACRO_SPACE_SIZE, MAX_MACROS, boot};
 
 pub(crate) mod keycode_convert;
 mod vial;
+
+/// A tap-hold keycode from VIA / Vial has no room for a morse profile, so
+/// [`from_via_keycode`] gives the default one (`u8::MAX`). Writing such a key
+/// where a tap-hold key with a profile of its own was keeps that profile: the
+/// profile belongs to the position (a thumb key's hold timing, say), and a key
+/// rebound in Vial should not quietly lose it. Anything else is written as it
+/// comes; a position that had no tap-hold key gets the default profile.
+fn keep_profile(old: KeyAction, new: KeyAction) -> KeyAction {
+    match (old, new) {
+        (KeyAction::TapHold(_, _, profile), KeyAction::TapHold(tap, hold, u8::MAX)) => {
+            KeyAction::TapHold(tap, hold, profile)
+        }
+        _ => new,
+    }
+}
 
 pub struct VialService<'a> {
     ctx: KeyboardContext<'a>,
@@ -109,7 +125,7 @@ impl<'a> VialService<'a> {
                 let row = report.output_data[2];
                 let col = report.output_data[3];
                 let keycode = BigEndian::read_u16(&report.output_data[4..6]);
-                let action = from_via_keycode(keycode);
+                let action = keep_profile(self.ctx.get_action(layer, row, col), from_via_keycode(keycode));
                 info!(
                     "Setting keycode: 0x{:02X} at ({},{}), layer {} as {:?}",
                     keycode, row, col, layer, action
@@ -226,13 +242,11 @@ impl<'a> VialService<'a> {
                 let (rows, cols, _) = self.ctx.keymap_dimensions();
                 for i in 0..(size as usize) {
                     let via_keycode = LittleEndian::read_u16(&report.output_data[idx..idx + 2]);
-                    let action = from_via_keycode(via_keycode);
                     let flat_index = offset as usize + i;
                     let (layer, in_layer) = (flat_index / (rows * cols), flat_index % (rows * cols));
-                    let _ = self
-                        .ctx
-                        .set_action(layer as u8, (in_layer / cols) as u8, (in_layer % cols) as u8, action)
-                        .await;
+                    let (layer, row, col) = (layer as u8, (in_layer / cols) as u8, (in_layer % cols) as u8);
+                    let action = keep_profile(self.ctx.get_action(layer, row, col), from_via_keycode(via_keycode));
+                    let _ = self.ctx.set_action(layer, row, col, action).await;
                     idx += 2;
                 }
             }
@@ -295,7 +309,8 @@ impl VialService<'_> {
 #[cfg(test)]
 mod tests {
     use embassy_futures::block_on;
-    use rmk_types::action::KeyAction;
+    use rmk_types::action::{Action, KeyAction};
+    use rmk_types::keycode::{HidKeyCode, KeyCode};
 
     use super::*;
     use crate::config::{BehaviorConfig, PositionalConfig};
@@ -303,7 +318,12 @@ mod tests {
 
     /// Build a minimal 1x1x1 keymap + `VialService` and run `f` against it.
     fn with_service<R>(f: impl FnOnce(&mut VialService) -> R) -> R {
-        let mut data = KeymapData::new([[[KeyAction::No]]]);
+        with_service_on(KeyAction::No, f)
+    }
+
+    /// As [`with_service`], with `key` as the keymap's only key.
+    fn with_service_on<R>(key: KeyAction, f: impl FnOnce(&mut VialService) -> R) -> R {
+        let mut data = KeymapData::new([[[key]]]);
         let mut behavior = BehaviorConfig::default();
         let positional = PositionalConfig::<1, 1>::default();
         let keymap = block_on(KeyMap::new(&mut data, &mut behavior, &positional));
@@ -393,6 +413,88 @@ mod tests {
             let mut get = layout_options_report(0x02, 0);
             process(service, &mut get);
             assert_eq!(BigEndian::read_u32(&get.input_data[2..6]), 0x00C0_FFEE);
+        });
+    }
+
+    /// A `DynamicKeymapSetKeyCode` (0x05) report for layer 0, row 0, col 0.
+    fn set_keycode_report(keycode: u16) -> ViaReport {
+        let mut output_data = [0u8; 32];
+        output_data[0] = 0x05; // DynamicKeymapSetKeyCode
+        BigEndian::write_u16(&mut output_data[4..6], keycode);
+        ViaReport {
+            input_data: output_data,
+            output_data,
+        }
+    }
+
+    /// A `DynamicKeymapSetBuffer` (0x13) report writing one keycode at offset 0.
+    fn set_buffer_report(keycode: u16) -> ViaReport {
+        let mut output_data = [0u8; 32];
+        output_data[0] = 0x13; // DynamicKeymapSetBuffer
+        output_data[3] = 1;
+        LittleEndian::write_u16(&mut output_data[4..6], keycode);
+        ViaReport {
+            input_data: output_data,
+            output_data,
+        }
+    }
+
+    const KEY_A: Action = Action::Key(KeyCode::Hid(HidKeyCode::A));
+    /// `LT(2, KC_SPACE)`
+    const LT2_SPACE: u16 = 0x4000 | (2 << 8) | 0x2C;
+
+    /// The morse profile of the keymap's only key, `None` if it is no tap-hold key.
+    fn profile_of(service: &VialService) -> Option<u8> {
+        match service.ctx.get_action(0, 0, 0) {
+            KeyAction::TapHold(_, _, profile) => Some(profile),
+            _ => None,
+        }
+    }
+
+    // A tap-hold key rebound from Vial keeps the profile its position had.
+    #[test]
+    fn set_keycode_keeps_tap_hold_profile() {
+        with_service_on(KeyAction::TapHold(KEY_A, Action::LayerOn(1), 1), |service| {
+            let mut report = set_keycode_report(LT2_SPACE);
+            process(service, &mut report);
+            assert_eq!(
+                service.ctx.get_action(0, 0, 0),
+                KeyAction::TapHold(Action::Key(KeyCode::Hid(HidKeyCode::Space)), Action::LayerOn(2), 0)
+            );
+            assert_eq!(profile_of(service), Some(1));
+        });
+    }
+
+    // The bulk write Vial uses for a whole keymap keeps it as well.
+    #[test]
+    fn set_buffer_keeps_tap_hold_profile() {
+        with_service_on(KeyAction::TapHold(KEY_A, Action::LayerOn(1), 1), |service| {
+            let mut report = set_buffer_report(LT2_SPACE);
+            process(service, &mut report);
+            assert_eq!(profile_of(service), Some(1));
+        });
+    }
+
+    // A position that held no tap-hold key gets the default profile.
+    #[test]
+    fn set_keycode_new_tap_hold_gets_default_profile() {
+        with_service_on(KeyAction::Single(KEY_A), |service| {
+            let mut report = set_keycode_report(LT2_SPACE);
+            process(service, &mut report);
+            assert_eq!(profile_of(service), Some(u8::MAX));
+        });
+    }
+
+    // A plain key replaces a tap-hold key as it comes.
+    #[test]
+    fn set_keycode_plain_key_replaces_tap_hold() {
+        with_service_on(KeyAction::TapHold(KEY_A, Action::LayerOn(1), 1), |service| {
+            let mut report = set_keycode_report(0x0005); // KC_B
+            process(service, &mut report);
+            assert_eq!(
+                service.ctx.get_action(0, 0, 0),
+                KeyAction::Single(Action::Key(KeyCode::Hid(HidKeyCode::B)))
+            );
         });
     }
 }

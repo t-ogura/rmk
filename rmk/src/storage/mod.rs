@@ -350,11 +350,12 @@ const fn fnv_hash(mut hash: u32, bytes: &[u8]) -> u32 {
     hash
 }
 
-/// FNV-1a over everything that frames stored bytes: rmk version, commit and features.
+/// FNV-1a over everything that frames stored bytes: rmk version, the storage-relevant
+/// sources (`RMK_STORAGE_SOURCE`, see build.rs) and features.
 /// A mismatch could decode an item as the wrong variant, so the storage is erased.
 pub(crate) const SCHEMA_HASH: u32 = {
     let mut hash = fnv_hash(FNV_OFFSET, env!("CARGO_PKG_VERSION").as_bytes());
-    hash = fnv_hash(hash, env!("RMK_COMMIT").as_bytes());
+    hash = fnv_hash(hash, env!("RMK_STORAGE_SOURCE").as_bytes());
     // Features gate variants of the two enums, shifting their postcard tags.
     hash = fnv_hash(hash, env!("RMK_FEATURES").as_bytes());
     // `keyboard.toml` sizes decide how a stored value is framed.
