@@ -14,6 +14,12 @@
 //! driven by [`ActionEvent`]s, published when a key action resolves. Tap-hold,
 //! morse, and tap dance keys are therefore classified by their final result;
 //! see [`keypress_step`] for the actions that cannot be classified.
+//!
+//! While the keyboard runs, [`set_auto_mouse_enabled`] turns the layer off and
+//! on, and [`set_auto_mouse_timeout`] replaces every entry's `timeout`: for a
+//! key or a settings screen that lets the user choose.
+
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_time::{Duration, Instant, Timer};
@@ -31,6 +37,36 @@ use crate::event::{
 };
 use crate::keymap::KeyMap;
 use crate::processor::Processor;
+
+/// `false`: motion neither brings the layer up nor keeps it up. A layer this
+/// runner already holds goes at its deadline, as without motion.
+static ENABLED: AtomicBool = AtomicBool::new(true);
+/// The wait, in ms, that replaces every entry's `timeout`; 0 = as configured.
+static TIMEOUT_MS: AtomicU16 = AtomicU16::new(0);
+
+/// Turn the auto mouse layer off or on again while the keyboard runs. It
+/// starts on. Off, a layer brought up by motion goes once its wait is over.
+pub fn set_auto_mouse_enabled(enabled: bool) {
+    ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Replace every entry's `timeout` while the keyboard runs (1 ms to 65.5 s);
+/// `None` goes back to the configured ones. A layer held already keeps its
+/// deadline until the next motion.
+pub fn set_auto_mouse_timeout(timeout: Option<Duration>) {
+    TIMEOUT_MS.store(timeout_ms(timeout), Ordering::Relaxed);
+}
+
+fn timeout_ms(timeout: Option<Duration>) -> u16 {
+    timeout.map_or(0, |t| t.as_millis().clamp(1, u16::MAX as u64) as u16)
+}
+
+fn timeout_override() -> Option<Duration> {
+    match TIMEOUT_MS.load(Ordering::Relaxed) {
+        0 => None,
+        ms => Some(Duration::from_millis(ms as u64)),
+    }
+}
 
 /// [`Runnable`] for the auto mouse layer task.
 ///
@@ -97,6 +133,9 @@ impl<'a, 'k> AutoMouseLayerRunner<'a, 'k> {
     }
 
     async fn on_pointing_event(&mut self, event: PointingEvent) {
+        if !ENABLED.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(idx) = match_entry(&self.entries, event.device_id) else {
             return;
         };
@@ -285,16 +324,28 @@ fn timeout_step(entries: &mut [EntryState], now: Instant) -> Vec<u8, MAX_AUTO_MO
 }
 
 fn pointing_step(entries: &mut [EntryState], idx: usize, now: Instant, activated_by_us: bool) -> PointingOutcome {
+    pointing_step_with(entries, idx, now, activated_by_us, timeout_override())
+}
+
+/// [`pointing_step`] with the run-time wait given (`None`: each entry's own).
+fn pointing_step_with(
+    entries: &mut [EntryState],
+    idx: usize,
+    now: Instant,
+    activated_by_us: bool,
+    timeout: Option<Duration>,
+) -> PointingOutcome {
     let target_layer = entries[idx].config.target_layer;
     let shared_with_other = layer_shared_with_other(entries, idx, target_layer);
     let entry = &mut entries[idx];
+    let timeout = timeout.unwrap_or(entry.config.timeout);
     if activated_by_us || shared_with_other {
         entry.self_activated = true;
         entry.overlap_warned = false;
-        entry.deadline = Some(now + entry.config.timeout);
+        entry.deadline = Some(now + timeout);
         PointingOutcome::Holding
     } else if entry.self_activated {
-        entry.deadline = Some(now + entry.config.timeout);
+        entry.deadline = Some(now + timeout);
         PointingOutcome::Idle
     } else if !entry.overlap_warned {
         entry.overlap_warned = true;
@@ -362,7 +413,7 @@ fn keypress_step(entries: &mut [EntryState], action: Action, now: Instant) -> Ve
                 let _ = released.push(layer);
             }
         } else if cfg.reset_timeout_on_key {
-            let timeout = cfg.timeout;
+            let timeout = timeout_override().unwrap_or(cfg.timeout);
             extend_deadline(&mut entries[i], now, timeout);
         }
     }
@@ -654,6 +705,37 @@ mod tests {
         assert!(entries[0].self_activated);
         assert_eq!(entries[0].deadline, Some(at(1000) + entries[0].config.timeout));
         assert!(!entries[0].overlap_warned);
+    }
+
+    // The wait set while the keyboard runs replaces the configured one, both
+    // when the layer comes up and when further motion pushes it on.
+    #[test]
+    fn pointing_step_uses_the_run_time_wait() {
+        let mut entries = [entry_with_layer(Some(1), 2)];
+        let wait = Some(embassy_time::Duration::from_millis(1500));
+
+        assert_eq!(
+            pointing_step_with(&mut entries, 0, at(1000), true, wait),
+            PointingOutcome::Holding
+        );
+        assert_eq!(entries[0].deadline, Some(at(2500)));
+        assert_eq!(
+            pointing_step_with(&mut entries, 0, at(2000), false, wait),
+            PointingOutcome::Idle
+        );
+        assert_eq!(entries[0].deadline, Some(at(3500)));
+        pointing_step_with(&mut entries, 0, at(3000), false, None);
+        assert_eq!(entries[0].deadline, Some(at(3000) + entries[0].config.timeout));
+    }
+
+    #[test]
+    fn run_time_wait_is_kept_in_whole_milliseconds() {
+        use embassy_time::Duration;
+        assert_eq!(timeout_ms(None), 0);
+        assert_eq!(timeout_ms(Some(Duration::from_millis(750))), 750);
+        // 0 means "as configured", so the shortest wait that can be set is 1 ms.
+        assert_eq!(timeout_ms(Some(Duration::from_millis(0))), 1);
+        assert_eq!(timeout_ms(Some(Duration::from_secs(100))), u16::MAX);
     }
 
     #[test]

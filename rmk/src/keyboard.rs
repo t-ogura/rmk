@@ -34,6 +34,7 @@ use crate::sleep::report_activity;
 use crate::{MAX_COMBOS, MAX_FORKS, boot};
 
 pub(crate) mod auto_mouse_layer;
+pub use auto_mouse_layer::{set_auto_mouse_enabled, set_auto_mouse_timeout};
 pub mod combo;
 pub(crate) mod fork;
 pub(crate) mod held_buffer;
