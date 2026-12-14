@@ -16,10 +16,12 @@
 //! see [`keypress_step`] for the actions that cannot be classified.
 //!
 //! While the keyboard runs, [`set_auto_mouse_enabled`] turns the layer off and
-//! on, and [`set_auto_mouse_timeout`] replaces every entry's `timeout`: for a
-//! key or a settings screen that lets the user choose.
+//! on, [`set_auto_mouse_timeout`] replaces every entry's `timeout`,
+//! [`set_auto_mouse_layer`] its `target_layer` and
+//! [`set_auto_mouse_exclude_layers`] its `exclude_layers`: for a key or a
+//! settings screen that lets the user choose.
 
-use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 
 use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_time::{Duration, Instant, Timer};
@@ -68,6 +70,50 @@ fn timeout_override() -> Option<Duration> {
     }
 }
 
+/// `LAYER` when every entry keeps its configured `target_layer`.
+const AS_CONFIGURED: u8 = u8::MAX;
+/// The layer that replaces every entry's `target_layer`.
+static LAYER: AtomicU8 = AtomicU8::new(AS_CONFIGURED);
+/// Set in `EXCLUDE` when it replaces every entry's `exclude_layers`.
+const EXCLUDE_SET: u32 = 1 << 31;
+/// The layers that replace every entry's `exclude_layers`, one bit each
+/// (layers 0 to 30), with [`EXCLUDE_SET`]; 0 = as configured.
+static EXCLUDE: AtomicU32 = AtomicU32::new(0);
+
+/// Replace every entry's `target_layer` while the keyboard runs; `None`, or
+/// a layer the keymap does not have, goes back to the configured ones. A
+/// layer brought up by motion under the old number goes at once.
+pub fn set_auto_mouse_layer(layer: Option<u8>) {
+    LAYER.store(layer.unwrap_or(AS_CONFIGURED), Ordering::Relaxed);
+}
+
+/// Replace every entry's `exclude_layers` while the keyboard runs (layers 0
+/// to 30; higher ones are left out); `None` goes back to the configured
+/// ones, `Some(&[])` excludes no layer.
+pub fn set_auto_mouse_exclude_layers(layers: Option<&[u8]>) {
+    EXCLUDE.store(exclude_mask(layers), Ordering::Relaxed);
+}
+
+fn exclude_mask(layers: Option<&[u8]>) -> u32 {
+    layers.map_or(0, |layers| {
+        layers
+            .iter()
+            .filter(|&&layer| layer < 31)
+            .fold(EXCLUDE_SET, |mask, &layer| mask | 1 << layer)
+    })
+}
+
+/// Whether a layer that keeps `config`'s entry from acting is active: one of
+/// `mask`'s layers if it is set ([`set_auto_mouse_exclude_layers`]), else
+/// one of the configured `exclude_layers`.
+fn excluded_layer_active(config: &AutoMouseLayerConfig, mask: u32, is_active: impl Fn(u8) -> bool) -> bool {
+    if mask & EXCLUDE_SET != 0 {
+        (0..31).any(|layer| mask & (1 << layer) != 0 && is_active(layer))
+    } else {
+        config.exclude_layers.iter().any(|&layer| is_active(layer))
+    }
+}
+
 /// [`Runnable`] for the auto mouse layer task.
 ///
 /// Always subscribes to [`PointingEvent`] and [`LayerChangeEvent`]; additionally subscribes
@@ -112,6 +158,7 @@ impl<'a, 'k> AutoMouseLayerRunner<'a, 'k> {
             let device_id = config.device_id;
             if entries
                 .push(EntryState {
+                    configured_layer: config.target_layer,
                     config,
                     self_activated: false,
                     deadline: None,
@@ -133,6 +180,7 @@ impl<'a, 'k> AutoMouseLayerRunner<'a, 'k> {
     }
 
     async fn on_pointing_event(&mut self, event: PointingEvent) {
+        self.follow_layer();
         if !ENABLED.load(Ordering::Relaxed) {
             return;
         }
@@ -145,12 +193,9 @@ impl<'a, 'k> AutoMouseLayerRunner<'a, 'k> {
         // A layer that already drives the pointing device -- a scroll layer, say
         // -- would otherwise have this layer stacked on top of it the moment the
         // user moves, silently replacing its keymap.
-        if self.entries[idx]
-            .config
-            .exclude_layers
-            .iter()
-            .any(|&layer| self.keymap.is_layer_active(layer))
-        {
+        let keymap = self.keymap;
+        let mask = EXCLUDE.load(Ordering::Relaxed);
+        if excluded_layer_active(&self.entries[idx].config, mask, |layer| keymap.is_layer_active(layer)) {
             return;
         }
         let target_layer = self.entries[idx].config.target_layer;
@@ -170,14 +215,11 @@ impl<'a, 'k> AutoMouseLayerRunner<'a, 'k> {
         // aside now rather than at the timeout: the user reached for a layer
         // that wants the pointing device, and waiting out `timeout` would leave
         // them with the wrong keymap and the wrong pointing mode meanwhile.
+        self.follow_layer();
         let keymap = self.keymap;
+        let mask = EXCLUDE.load(Ordering::Relaxed);
         for entry in self.entries.iter_mut() {
-            if entry.self_activated
-                && entry
-                    .config
-                    .exclude_layers
-                    .iter()
-                    .any(|&layer| keymap.is_layer_active(layer))
+            if entry.self_activated && excluded_layer_active(&entry.config, mask, |layer| keymap.is_layer_active(layer))
             {
                 keymap.deactivate_layer_if_active(entry.config.target_layer);
             }
@@ -197,6 +239,7 @@ impl<'a, 'k> AutoMouseLayerRunner<'a, 'k> {
     }
 
     async fn on_action_event(&mut self, event: ActionEvent) {
+        self.follow_layer();
         if !event.keyboard_event.pressed || !self.any_action_event_configured {
             return;
         }
@@ -212,6 +255,9 @@ impl<'a, 'k> AutoMouseLayerRunner<'a, 'k> {
 /// Per-entry runtime state.
 #[derive(Clone)]
 struct EntryState {
+    /// `config.target_layer` follows [`set_auto_mouse_layer`]; this is the
+    /// configured one, to go back to.
+    configured_layer: u8,
     config: AutoMouseLayerConfig,
     /// `true` while this entry is holding the layer active. Multiple entries
     /// may hold the same layer simultaneously when they share `target_layer`.
@@ -237,6 +283,7 @@ impl AutoMouseLayerRunner<'_, '_> {
     }
 
     async fn on_deadline(&mut self) {
+        self.follow_layer();
         for layer in timeout_step(&mut self.entries, Instant::now()) {
             self.keymap.deactivate_layer_if_active(layer);
         }
@@ -274,6 +321,46 @@ impl Runnable for AutoMouseLayerRunner<'_, '_> {
             }
         }
     }
+}
+
+impl AutoMouseLayerRunner<'_, '_> {
+    /// Bring the entries to the layer of [`set_auto_mouse_layer`]: first
+    /// thing in every handler, so that no event acts on the old one.
+    fn follow_layer(&mut self) {
+        let wanted = LAYER.load(Ordering::Relaxed);
+        for layer in layer_step(&mut self.entries, wanted, self.keymap.num_layer()) {
+            self.keymap.deactivate_layer_if_active(layer);
+        }
+    }
+}
+
+/// Give every entry the layer `wanted` ([`AS_CONFIGURED`], or one the keymap
+/// does not have: its configured one). An entry that holds its old layer
+/// lets go of it; the layers no entry holds any more are returned, to be
+/// deactivated.
+fn layer_step(entries: &mut [EntryState], wanted: u8, num_layer: usize) -> Vec<u8, MAX_AUTO_MOUSE_LAYERS> {
+    let mut released: Vec<u8, MAX_AUTO_MOUSE_LAYERS> = Vec::new();
+    for i in 0..entries.len() {
+        let layer = if wanted == AS_CONFIGURED || wanted as usize >= num_layer {
+            entries[i].configured_layer
+        } else {
+            wanted
+        };
+        let old = entries[i].config.target_layer;
+        if layer == old {
+            continue;
+        }
+        entries[i].config.target_layer = layer;
+        if entries[i].self_activated {
+            entries[i].self_activated = false;
+            entries[i].deadline = None;
+            entries[i].overlap_warned = false;
+            if !layer_still_held(entries, old) && !released.contains(&old) {
+                let _ = released.push(old);
+            }
+        }
+    }
+    released
 }
 
 fn earliest_deadline(entries: &[EntryState]) -> Option<Instant> {
@@ -475,6 +562,7 @@ mod tests {
 
     fn entry(device_id: Option<u8>) -> EntryState {
         EntryState {
+            configured_layer: 0,
             config: AutoMouseLayerConfig {
                 device_id,
                 target_layer: 0,
@@ -1296,6 +1384,67 @@ mod tests {
         assert!(released.is_empty());
         assert!(entries[0].self_activated);
         assert_eq!(entries[0].deadline, Some(at(10_000)));
+    }
+
+    #[test]
+    fn the_layer_can_change_while_the_keyboard_runs() {
+        let mut e = entry(None);
+        e.configured_layer = 4;
+        e.config.target_layer = 4;
+        let mut entries = [e];
+
+        // Not held: only the number changes.
+        assert!(layer_step(&mut entries, 6, 8).is_empty());
+        assert_eq!(entries[0].config.target_layer, 6);
+        assert!(layer_step(&mut entries, 6, 8).is_empty());
+
+        // Held under the old number: let go of it.
+        entries[0].self_activated = true;
+        entries[0].deadline = Some(at(1000));
+        assert_eq!(layer_step(&mut entries, AS_CONFIGURED, 8).as_slice(), &[6]);
+        assert_eq!(entries[0].config.target_layer, 4);
+        assert!(!entries[0].self_activated);
+        assert!(entries[0].deadline.is_none());
+
+        // A layer the keymap does not have: the configured one.
+        assert!(layer_step(&mut entries, 8, 8).is_empty());
+        assert_eq!(entries[0].config.target_layer, 4);
+
+        // Another entry still holds the old layer: it stays up.
+        let mut a = entry(Some(0));
+        let mut b = entry(None);
+        for e in [&mut a, &mut b] {
+            e.configured_layer = 4;
+            e.config.target_layer = 4;
+            e.self_activated = true;
+        }
+        b.configured_layer = 5;
+        let mut entries = [a, b];
+        assert!(layer_step(&mut entries, AS_CONFIGURED, 8).is_empty());
+        assert!(entries[0].self_activated);
+        assert_eq!(entries[1].config.target_layer, 5);
+    }
+
+    #[test]
+    fn the_excluded_layers_can_change_while_the_keyboard_runs() {
+        let mut e = entry(None);
+        e.config.exclude_layers = &[3];
+        let only = |active: u8| move |layer: u8| layer == active;
+
+        // As configured.
+        assert!(excluded_layer_active(&e.config, exclude_mask(None), only(3)));
+        assert!(!excluded_layer_active(&e.config, exclude_mask(None), only(6)));
+        // Replaced.
+        let six = exclude_mask(Some(&[6]));
+        assert!(!excluded_layer_active(&e.config, six, only(3)));
+        assert!(excluded_layer_active(&e.config, six, only(6)));
+        // None at all.
+        let none = exclude_mask(Some(&[]));
+        assert!(!excluded_layer_active(&e.config, none, only(3)));
+        assert!((0..31).all(|layer| !excluded_layer_active(&e.config, none, only(layer))));
+        // Layers past 30 are left out; 30 is not.
+        assert_eq!(exclude_mask(Some(&[31, 200])), EXCLUDE_SET);
+        assert!(excluded_layer_active(&e.config, exclude_mask(Some(&[30])), only(30)));
     }
 
     #[test]
