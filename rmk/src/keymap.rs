@@ -348,6 +348,30 @@ impl KeyMapInner<'_> {
         cache.map_or(default_layer, |cache| core::mem::replace(cache, layer))
     }
 
+    /// The layer recorded for `source`, if it has a slot in a layer cache.
+    fn cached_layer(&self, source: KeyboardEventSource) -> Option<u8> {
+        let cache = match source {
+            KeyboardEventSource::Key(key_pos) => {
+                let ci = self.cache_index(key_pos.row as usize, key_pos.col as usize);
+                self.layer_cache.get(ci)
+            }
+            KeyboardEventSource::RotaryEncoder(encoder_pos) if encoder_pos.direction != Direction::None => {
+                let ci = self.encoder_cache_index(encoder_pos.id as usize, encoder_pos.direction as usize);
+                self.encoder_layer_cache.get(ci)
+            }
+            KeyboardEventSource::Touch(touch_pos) => {
+                let ci = self.touch_cache_index(touch_pos.id as usize, touch_pos.gesture);
+                self.touch_layer_cache.get(ci)
+            }
+            KeyboardEventSource::RotaryEncoder(_)
+            | KeyboardEventSource::Combo(_)
+            | KeyboardEventSource::Macro
+            | KeyboardEventSource::Virtual(_)
+            | KeyboardEventSource::KeyCode(_) => None,
+        };
+        cache.copied()
+    }
+
     fn update_fn_layer_state(&mut self) {
         if self.num_layer > 3 {
             self.layer_state[3] = self.layer_state[1] && self.layer_state[2];
@@ -519,29 +543,21 @@ impl<'a> KeyMap<'a> {
         self.inner.borrow().get_action_at(source, layer)
     }
 
+    /// The action a release of `source` resolves to, as
+    /// [`Self::get_action_with_layer_cache`] would return it, but without
+    /// resetting the layer the key's press recorded.
+    pub(crate) fn peek_release_action(&self, source: KeyboardEventSource) -> KeyAction {
+        let inner = self.inner.borrow();
+        let layer = inner.cached_layer(source).unwrap_or(inner.behavior.default_layer);
+        inner.get_action_at(source, layer as usize)
+    }
+
     /// The layer a held key came from. Combos and macros use the top active layer.
     pub(crate) fn pressed_layer(&self, source: KeyboardEventSource) -> u8 {
         let inner = self.inner.borrow();
-        let cache = match source {
-            KeyboardEventSource::Key(key_pos) => {
-                let ci = inner.cache_index(key_pos.row as usize, key_pos.col as usize);
-                inner.layer_cache.get(ci)
-            }
-            KeyboardEventSource::RotaryEncoder(encoder_pos) if encoder_pos.direction != Direction::None => {
-                let ci = inner.encoder_cache_index(encoder_pos.id as usize, encoder_pos.direction as usize);
-                inner.encoder_layer_cache.get(ci)
-            }
-            KeyboardEventSource::Touch(touch_pos) => {
-                let ci = inner.touch_cache_index(touch_pos.id as usize, touch_pos.gesture);
-                inner.touch_layer_cache.get(ci)
-            }
-            KeyboardEventSource::RotaryEncoder(_)
-            | KeyboardEventSource::Combo(_)
-            | KeyboardEventSource::Macro
-            | KeyboardEventSource::Virtual(_)
-            | KeyboardEventSource::KeyCode(_) => None,
-        };
-        cache.copied().unwrap_or_else(|| inner.get_activated_layer())
+        inner
+            .cached_layer(source)
+            .unwrap_or_else(|| inner.get_activated_layer())
     }
 
     /// Read the action currently bound to a `(layer, row, col)` position.
@@ -993,5 +1009,34 @@ mod test {
             keymap.get_action_with_layer_cache(KeyboardEvent::key(0, 0, false)),
             k!(A)
         );
+    }
+
+    #[test]
+    fn peeking_a_release_leaves_the_layer_its_press_recorded() {
+        use crate::config::{BehaviorConfig, PositionalConfig};
+        use crate::event::KeyboardEvent;
+        use crate::keymap::{KeyMap, KeymapData};
+
+        // One key per layer: layer 0 holds A, layer 1 holds B.
+        let mut data = KeymapData::<1, 1, 2>::new([[[k!(A)]], [[k!(B)]]]);
+        let mut behavior = BehaviorConfig::default();
+        let positional = PositionalConfig::<1, 1>::default();
+        let keymap = KeyMap::build(&mut data, &mut behavior, &positional);
+        let release = KeyboardEvent::key(0, 0, false);
+
+        // Pressed on layer 1, which goes off again before the release.
+        assert!(keymap.activate_layer_if_inactive(1));
+        assert_eq!(
+            keymap.get_action_with_layer_cache(KeyboardEvent::key(0, 0, true)),
+            k!(B)
+        );
+        keymap.deactivate_layer_if_active(1);
+
+        // Peeking reads the press's layer as often as asked and leaves it for
+        // the release, whose lookup then resets it to the default layer.
+        assert_eq!(keymap.peek_release_action(release.source), k!(B));
+        assert_eq!(keymap.peek_release_action(release.source), k!(B));
+        assert_eq!(keymap.get_action_with_layer_cache(release), k!(B));
+        assert_eq!(keymap.peek_release_action(release.source), k!(A));
     }
 }

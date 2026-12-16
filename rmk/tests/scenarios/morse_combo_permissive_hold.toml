@@ -92,3 +92,15 @@ steps = [
   { release = [1, 8] },  # Release D
 ]
 expect = [["B"], [], ["Kp3"], []]
+
+[[test]]
+name = "replayed_combo_key_releases_on_its_layer"
+steps = [
+  { delay = 20 },
+  { press = [3, 5] },    # Press LT(1, D, p0)
+  { press = [1, 7] },    # Press MT(C, LGui) — waits for its combos
+  { delay = 1 },
+  { release = [1, 7] },  # Release C — LT resolves as hold
+  { release = [3, 5] },  # Release LT
+]
+expect = [["Kp3"], []]

@@ -400,11 +400,27 @@ impl<'a> Keyboard<'a> {
         // Capture the event time once per event and thread it through.
         let event_time = Instant::now();
 
-        // Process key
-        let key_action = &self.keymap.get_action_with_layer_cache(event);
-
-        if !self.combo_on || self.process_combo(key_action, event, event_time).await {
-            self.process_key_action(key_action, event, event_time).await
+        // A press is looked up on the active layers and records that layer for
+        // its release; looking a release up reads that record and resets it. The
+        // combo code may first replay this key's buffered press, and the replay
+        // can land on another layer (it can resolve a held layer-tap as hold) and
+        // record that one. So a release only reads the record for the combo code
+        // and is looked up after it. Looked up before, it kept the action from the
+        // first lookup; a tap-hold action there sent it down the morse path, which
+        // dropped it, and the replayed key stayed held on the host.
+        let key_action = if event.pressed {
+            self.keymap.get_action_with_layer_cache(event)
+        } else {
+            self.keymap.peek_release_action(event.source)
+        };
+        let process = !self.combo_on || self.process_combo(&key_action, event, event_time).await;
+        let key_action = if event.pressed {
+            key_action
+        } else {
+            self.keymap.get_action_with_layer_cache(event)
+        };
+        if process {
+            self.process_key_action(&key_action, event, event_time).await
         }
     }
 

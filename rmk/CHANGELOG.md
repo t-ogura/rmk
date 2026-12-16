@@ -72,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fix UTF-8 panics when non-ASCII names are used in `keyboard.toml` aliases, and accept Unicode whitespace between keymap actions
 - Honour `SET_PROTOCOL` on the boot-subclass keyboard interface. The keyboard interface now accepts both modes and reports the selected one
 - Reboot instead of re-running trouble's host runner after it stops, and when a split link the host still holds is unknown to the controller.
+- A combo key whose waiting press is replayed after a layer change, such as a layer-tap resolved as hold on that press, releases on the layer the replay pressed it on. Its release was looked up on the old layer; a tap-hold action there dropped it, and the key stayed held on the host.
 
 ## [0.9.0] - 2026-08-27
 

@@ -73,3 +73,22 @@ steps = [
   { release = [1, 7] },  # Release C
 ]
 expect = [["LShift"], ["LShift", "Kp3"], ["Kp3"], []]
+
+# A combo key whose buffered press is replayed after a layer change releases on
+# the layer the replay pressed it on. Replaying C resolves the held LT as hold,
+# so C presses Kp3 from layer 1. Its release used to be looked up before that
+# replay, as MT(C, LGui) from layer 0; the morse release path found no morse key
+# to release and dropped it, and Kp3 stayed held on the host. LT(1, D, p0) is in
+# no combo, as on the keyboard where this was found; p0 sets nothing, so the
+# file's mode applies.
+[[test]]
+name = "replayed_combo_key_releases_on_its_layer"
+steps = [
+  { delay = 20 },
+  { press = [3, 5] },    # Press LT(1, D, p0)
+  { press = [1, 7] },    # Press MT(C, LGui) — waits for its combos
+  { delay = 1 },
+  { release = [1, 7] },  # Release C — its press is replayed first
+  { release = [3, 5] },  # Release LT
+]
+expect = [["Kp3"], []]
